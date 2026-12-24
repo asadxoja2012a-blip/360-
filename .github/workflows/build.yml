@@ -1,4 +1,4 @@
-name: Build CamControl3D Offline APK
+name: Build CamControl3D APK (Zero-429)
 
 on:
   push:
@@ -18,13 +18,13 @@ jobs:
           set -e
           ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
           if [ -n "$ZIP_FILE" ]; then
-            echo "Found ZIP: $ZIP_FILE, extracting..."
+            echo "Found ZIP: $ZIP_FILE"
             mkdir -p _src_extracted
             unzip -o "$ZIP_FILE" -d _src_extracted
-            if [ -f "_src_extracted/settings.gradle" ] || [ -f "_src_extracted/settings.gradle.kts" ]; then
+            if [ -f "_src_extracted/AndroidManifest.xml" ]; then
               cp -rn _src_extracted/* . || true
             else
-              SUBDIR=$(find _src_extracted -maxdepth 2 -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs dirname)
+              SUBDIR=$(find _src_extracted -maxdepth 3 -name "AndroidManifest.xml" | head -n 1 | xargs dirname)
               if [ -n "$SUBDIR" ]; then
                 cp -rn "$SUBDIR"/* . || true
               fi
@@ -38,28 +38,69 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Find project root and build Debug APK
+      - name: Build Debug APK directly (no Gradle 429)
         run: |
           set -e
-          SETTINGS_FILE=$(find . -maxdepth 4 -not -path './_src_extracted*' \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: settings.gradle still not found!"
+          MANIFEST=$(find . -maxdepth 5 -not -path './_src_extracted*' -name "AndroidManifest.xml" | head -n 1)
+          if [ -z "$MANIFEST" ]; then
+            echo "ERROR: AndroidManifest.xml not found!"
             exit 1
           fi
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          echo "Building in: $PROJECT_DIR"
-          cd "$PROJECT_DIR"
-          gradle assembleDebug --no-daemon
+          SRC_MAIN=$(dirname "$MANIFEST")
+          echo "Using src/main: $SRC_MAIN"
+
+          PLATFORM_JAR=$(find "$ANDROID_HOME/platforms" -name "android.jar" | sort -V | tail -n 1)
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          echo "PLATFORM_JAR=$PLATFORM_JAR"
+          echo "BUILD_TOOLS=$BUILD_TOOLS"
+
+          mkdir -p build/gen build/obj build/dex build/apk
+
+          "$BUILD_TOOLS/aapt2" compile --dir "$SRC_MAIN/res" -o build/res.zip
+          "$BUILD_TOOLS/aapt2" link -o build/unsigned.apk \
+            -I "$PLATFORM_JAR" \
+            --manifest "$MANIFEST" \
+            --java build/gen \
+            --min-sdk-version 24 \
+            --target-sdk-version 34 \
+            build/res.zip
+
+          JAVA_FILES=$(find "$SRC_MAIN/java" -name "*.java")
+          GEN_FILES=$(find build/gen -name "*.java" 2>/dev/null || true)
+          javac -source 17 -target 17 -encoding UTF-8 \
+            -cp "$PLATFORM_JAR" \
+            -d build/obj \
+            $JAVA_FILES $GEN_FILES
+
+          "$BUILD_TOOLS/d8" --min-api 24 --lib "$PLATFORM_JAR" --output build/dex $(find build/obj -name "*.class")
+
+          cp build/unsigned.apk build/packed.apk
+          (cd build/dex && zip -q ../packed.apk classes.dex)
+          if [ -d "$SRC_MAIN/assets" ]; then
+            (cd "$SRC_MAIN" && zip -qr "$(pwd)/build/packed.apk" assets)
+          fi
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 build/packed.apk build/aligned.apk
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            mkdir -p "$HOME/.android"
+            keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          "$BUILD_TOOLS/apksigner" sign --ks "$HOME/.android/debug.keystore" \
+            --ks-pass pass:android --key-pass pass:android \
+            --out build/CamControl3D-Redmi14C.apk build/aligned.apk
+
+          ls -lh build/CamControl3D-Redmi14C.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CamControl3D-Personal-Offline-APK
-          path: "**/app/build/outputs/apk/debug/app-debug.apk"
+          name: CamControl3D-Redmi14C-APK
+          path: build/CamControl3D-Redmi14C.apk
           if-no-files-found: error
           
